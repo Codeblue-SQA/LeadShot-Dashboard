@@ -1,0 +1,8 @@
+flask
+flask-cors
+selenium
+cloudinary
+python-dotenv
+Pillow
+requests
+schedule
