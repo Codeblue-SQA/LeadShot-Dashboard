@@ -227,18 +227,34 @@ def _parse_bool_field(value):
             return False
     return None
 
+
 PIPELINE_FIELD_CANDIDATES = {
-    "record_source": ["Record Source"],
-    "image_attachment": ["Image", "Uploaded Image", "Mockup Image", "Screenshot"],
-    "page_url": ["Lead Page URL", "Page URL", "Website", "Website Address"],
+   "record_source": ["Record Source"],
+    "image_field": ["Image"],
+    "mockup_attachment": ["Mockup"],
+    "business_website": ["Business Website", "Website Address", "Website"],
+    "page_url": ["Lead Page URL", "Page URL"],
     "spam_reason": ["Spam Reason", "Spam Detail"],
     "sanitized_link": ["sanitized_link", "Sanitized Link"],
-    "quote_value": ["quote_value", "Quote Value"],
+    "quote_value": ["Avg. Quote Value", "quote_value", "Quote Value"],
+    "revised_quote_value": ["Revised Avg. Quote Value", "revised_quote_value"],
     "currency": ["currency", "Currency"],
     "products": ["products", "Products"],
     "journey": ["Journey"],
     "payment_visits": ["Payment Link Visits", "Payment link visit", "Payment Link Visit"],
 }
+def _normalize_url(url):
+    """Airtable link fields sometimes store the URL without a protocol
+    (e.g. 'signmakerz.com/...'), which browsers then treat as a relative
+    path off the current page instead of an absolute link. Prefix https://
+    when it's missing."""
+    if not url:
+        return url
+    url = url.strip()
+    if url and not url.lower().startswith(("http://", "https://")):
+        return f"https://{url}"
+    return url
+
 
 def build_lead_pipeline(base_id, leads_table, email, other_projects=None):
     record = find_airtable_record(base_id, leads_table, "Email", email, max_wait=3)
@@ -259,7 +275,9 @@ def build_lead_pipeline(base_id, leads_table, email, other_projects=None):
 
     fields = record["fields"]
 
+
     # 1. Submitted
+    page_url = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["page_url"], "")
     stages["submitted"]["done"] = True
     stages["submitted"]["detail"] = f"Lead created {record.get('createdTime', '')}"
     stages["submitted"]["fields"] = [
@@ -267,6 +285,7 @@ def build_lead_pipeline(base_id, leads_table, email, other_projects=None):
         {"label": "Email", "value": fields.get("Email", "—")},
         {"label": "Phone", "value": fields.get("Phone", "—")},
         {"label": "Record Source", "value": get_first_field(fields, PIPELINE_FIELD_CANDIDATES["record_source"], "—")},
+        {"label": "Page URL", "value": page_url or "—", "type": "link"},
     ]
 
     # 2. Duplicate Check — now includes the real "Duplication Status" field
@@ -299,20 +318,23 @@ def build_lead_pipeline(base_id, leads_table, email, other_projects=None):
         {"label": "Found elsewhere", "value": ", ".join(f"{d['project']} ({d['count']})" for d in found_elsewhere) or "—"},
     ]
 
-    # 3. Image / Website — separate image attachment vs. page URL string
     page_url = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["page_url"], "")
-    image_raw = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["image_attachment"], None)
-    image_url = None
-    if isinstance(image_raw, list) and image_raw:
-        image_url = image_raw[0].get("url")
-    elif isinstance(image_raw, str) and image_raw:
-        image_url = image_raw
+     
+   # 3. Image / Website
+    business_website = _normalize_url(get_first_field(fields, PIPELINE_FIELD_CANDIDATES["business_website"], ""))
 
-    stages["image_website"]["done"] = bool(page_url or image_url)
-    stages["image_website"]["detail"] = "Captured" if (page_url or image_url) else "Not yet captured"
+    image_raw = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["image_field"], "")
+    image_urls = []
+    if isinstance(image_raw, list) and image_raw:
+        image_urls = [item.get("url") for item in image_raw if isinstance(item, dict) and item.get("url")]
+    elif isinstance(image_raw, str) and image_raw:
+        image_urls = [_normalize_url(u.strip()) for u in image_raw.split(",") if u.strip()]
+
+    stages["image_website"]["done"] = bool(image_urls or business_website)
+    stages["image_website"]["detail"] = f"{len(image_urls)} image(s) captured" if image_urls else "Not yet captured"
     stages["image_website"]["fields"] = [
-        {"label": "Page URL", "value": page_url or "—", "type": "link"},
-        {"label": "Image", "value": image_url or "—", "type": "image"},
+        {"label": "Business Website", "value": business_website or "—", "type": "link"},
+        {"label": "Images", "value": image_urls, "type": "link_list"},
     ]
 
     # 4. Spam Check — fixed: parse "true"/"false" strings, not just Python bools
@@ -346,27 +368,32 @@ def build_lead_pipeline(base_id, leads_table, email, other_projects=None):
         {"label": "AI Call Error", "value": ai_call_error or "—"},
     ]
 
+
     # 6. Payment Link
-    payment_link = fields.get("Payment Link", "")
-    sanitized_link = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["sanitized_link"], "")
+    payment_link = _normalize_url(fields.get("Payment Link", ""))
+    sanitized_link = _normalize_url(get_first_field(fields, PIPELINE_FIELD_CANDIDATES["sanitized_link"], ""))
     quote_value = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["quote_value"], "")
+    revised_quote_value = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["revised_quote_value"], "")
     currency = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["currency"], "")
     products = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["products"], "")
     payment_visits = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["payment_visits"], 0)
-    if sanitized_link and quote_value:
-        stages["payment_link"]["done"] = True
-        stages["payment_link"]["detail"] = "Processed"
-    elif payment_link:
-        stages["payment_link"]["detail"] = "Link set, awaiting automation"
-    else:
-        stages["payment_link"]["detail"] = "No payment link yet"
+
+    mockup_raw = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["mockup_attachment"], None)
+    mockup_urls = []
+    if isinstance(mockup_raw, list) and mockup_raw:
+        mockup_urls = [item.get("url") for item in mockup_raw if isinstance(item, dict) and item.get("url")]
+    elif isinstance(mockup_raw, str) and mockup_raw:
+        mockup_urls = [_normalize_url(u.strip()) for u in mockup_raw.split(",") if u.strip()]
+
     stages["payment_link"]["fields"] = [
         {"label": "Payment Link", "value": payment_link or "—", "type": "link"},
         {"label": "Sanitized Link", "value": sanitized_link or "—", "type": "link"},
-        {"label": "Quote Value", "value": quote_value or "—"},
+        {"label": "Avg. Quote Value", "value": quote_value or "—"},
+        {"label": "Revised Avg. Quote Value", "value": revised_quote_value or "—"},
         {"label": "Currency", "value": currency or "—"},
         {"label": "Products", "value": products or "—"},
         {"label": "Payment Link Visits", "value": payment_visits or 0},
+        {"label": "Mockup Images", "value": mockup_urls, "type": "image_thumbs"},
     ]
 
     # 7. Journey
@@ -415,3 +442,41 @@ def get_first_field(fields, candidates, default=""):
     return default
 
 
+
+
+
+#payment link check 
+def get_payment_link_check(base_id, leads_table, email):
+    """Standalone check: does this lead have a payment link set, and are
+    mockup images available? Used by the separate Payment Link Check tab."""
+    record = find_airtable_record(base_id, leads_table, "Email", email, max_wait=3)
+    if not record:
+        return {"found": False, "email": email}
+
+    fields = record["fields"]
+    payment_link = _normalize_url(fields.get("Payment Link", ""))
+    sanitized_link = _normalize_url(get_first_field(fields, PIPELINE_FIELD_CANDIDATES["sanitized_link"], ""))
+    quote_value = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["quote_value"], "")
+    revised_quote_value = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["revised_quote_value"], "")
+    payment_visits = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["payment_visits"], 0)
+
+    image_raw = get_first_field(fields, PIPELINE_FIELD_CANDIDATES["image_attachment"], None)
+    image_urls = []
+    if isinstance(image_raw, list) and image_raw:
+        image_urls = [item.get("url") for item in image_raw if isinstance(item, dict) and item.get("url")]
+    elif isinstance(image_raw, str) and image_raw:
+        image_urls = [_normalize_url(u.strip()) for u in image_raw.split(",") if u.strip()]
+
+    return {
+        "found": True,
+        "email": email,
+        "record_id": record["id"],
+        "has_payment_link": bool(payment_link),
+        "has_mockup_images": bool(image_urls),
+        "payment_link": payment_link or None,
+        "sanitized_link": sanitized_link or None,
+        "quote_value": quote_value or None,
+        "revised_quote_value": revised_quote_value or None,
+        "payment_link_visits": payment_visits or 0,
+        "mockup_images": image_urls,
+    }

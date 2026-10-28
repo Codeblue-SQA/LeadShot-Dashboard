@@ -48,7 +48,7 @@ export default function Sidebar({ view, active, onSelectView, onSelectProject })
         <p className="label">Test Data </p>
         <p className="row">Codeblue Test</p>
         <p className="row">zainabbashir.codeblue@gmail.com</p>
-        <p className="row">+1 (276) 786-4577</p>
+        <p className="row">+1 (111) 111-1111</p>
         <p className="row">CodeBlue.png</p>
       </div>
     </aside>

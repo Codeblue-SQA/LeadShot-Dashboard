@@ -10,6 +10,7 @@ import JourneyResult from "./JourneyResults.jsx";
 import SpamCheckResult from "./SpamCheckResult.jsx";
 import Lightbox from "./Lightbox.jsx";
 import TodayLeadsTable from "./TodayLeadsTable.jsx";
+import PaymentLinkCheck from "./PaymentLinkCheck.jsx";
 
 export default function ProjectPanel({ project }) {
   const [tab, setTab] = useState("auto");
@@ -18,9 +19,10 @@ export default function ProjectPanel({ project }) {
   const [running, setRunning] = useState(false);
   const [runMsg, setRunMsg] = useState(null);
   const [lightbox, setLightbox] = useState(null);
+  const [leadEmail, setLeadEmail] = useState("");
 
-  const [prospectResult, setProspectResult] = useState(null);
-  const [prospectLoading, setProspectLoading] = useState(false);
+  // const [prospectResult, setProspectResult] = useState(null);
+  // const [prospectLoading, setProspectLoading] = useState(false);
   const [aiCallResult, setAiCallResult] = useState(null);
   const [aiCallLoading, setAiCallLoading] = useState(false);
 
@@ -41,7 +43,7 @@ export default function ProjectPanel({ project }) {
     fetchTab("auto");
     fetchTab("formfilling");
     fetchTab("after");
-    setProspectResult(null);
+    // setProspectResult(null);
     setAiCallResult(null);
     setRunMsg(null);
   }, [fetchTab]);
@@ -49,22 +51,6 @@ export default function ProjectPanel({ project }) {
   const handleRun = async () => {
     setRunning(true);
 
-    if (tab === "prospect") {
-      setProspectLoading(true);
-      setRunMsg({ type: "info", msg: "filling form and checking Airtable mapping…" });
-      try {
-        const data = await api.runProspectTest(project.id);
-        setProspectResult(data);
-        setRunMsg(data.status === "pass"
-          ? { type: "success", msg: "Mapping verified" }
-          : { type: "error", msg: "Mapping issues found" });
-      } catch {
-        setRunMsg({ type: "error", msg: "Cannot reach backend. Is api.py running?" });
-      }
-      setProspectLoading(false);
-      setRunning(false);
-      return;
-    }
 
     if (tab === "aicall") {
       setAiCallLoading(true);
@@ -108,8 +94,8 @@ export default function ProjectPanel({ project }) {
 
   const totalCount = Object.values(imgs).reduce((a, b) => a + b.length, 0);
   const currentTab = TABS.find((t) => t.key === tab);
-  const showRunButton = tab !== "pipeline" && tab !== "duplicate" && tab !== "journey" && tab !== "spam";
-
+  // const showRunButton = tab !== "pipeline" && tab !== "duplicate" && tab !== "journey" && tab !== "spam" && tab !== "prospect";
+ const showRunButton = tab !== "pipeline" && tab !== "duplicate" && tab !== "journey" && tab !== "spam" && tab !== "prospect" && tab !== "paymentlink";
   return (
     <div className="panel">
       <div className="panel-header">
@@ -152,17 +138,19 @@ export default function ProjectPanel({ project }) {
 
       <div className="tab-desc">{currentTab?.desc}</div>
 
-      {tab === "prospect" && <ProspectResult result={prospectResult} loading={prospectLoading} />}
+      {/* {tab === "prospect" && <ProspectResult result={prospectResult} loading={prospectLoading} />} */}
+      {tab === "prospect" && <ProspectResult projectId={project.id} />}
      {tab === "aicall" && (
   <>
     <AiCallResult result={aiCallResult} loading={aiCallLoading} />
     <TodayLeadsTable projectId={project.id} />
   </>
 )}
-      {tab === "duplicate" && <DuplicateCheckForm projectUrl={project.url} />}
-      {tab === "pipeline" && <PipelineStatus projectId={project.id} />}
-      {tab === "journey" && <JourneyResult projectId={project.id} />}
-      {tab === "spam" && <SpamCheckResult projectId={project.id} />}
+      {tab === "duplicate" && <DuplicateCheckForm projectUrl={project.url} email={leadEmail} onEmailChange={setLeadEmail} />}
+      {tab === "pipeline" && <PipelineStatus projectId={project.id} email={leadEmail} onEmailChange={setLeadEmail}/>}
+      {tab === "journey" && <JourneyResult projectId={project.id} email={leadEmail} onEmailChange={setLeadEmail} />}
+      {tab === "spam" && <SpamCheckResult projectId={project.id} email={leadEmail} onEmailChange={setLeadEmail}/>}
+      {tab === "paymentlink" && <PaymentLinkCheck projectId={project.id} email={leadEmail} onEmailChange={setLeadEmail}/>}
       {["auto", "formfilling", "after"].includes(tab) && (
         <ScreenshotGrid images={imgs[tab]} loading={loading[tab]} onSelect={setLightbox} />
       )}

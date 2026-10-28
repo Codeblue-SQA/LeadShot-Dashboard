@@ -1,3 +1,8 @@
+import json
+import logging
+import re
+import sys
+from logging.handlers import RotatingFileHandler
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from selenium import webdriver
@@ -6,18 +11,16 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-import cloudinary
-import cloudinary.uploader
-import cloudinary.api
 import os
 import time
+import requests
 import schedule
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 
-load_dotenv() 
+load_dotenv()
 
 from airtable_utils import (
     check_prospect_mapping,
@@ -27,30 +30,84 @@ from airtable_utils import (
     find_records_created_today, 
     build_lead_pipeline,
     get_first_field,
+    get_payment_link_check,
     get_lead_pipeline_status,
     render_record_as_image,
 )
+from storage_providers import get_provider
 import db
 
-load_dotenv()
-print("DEBUG QUICKSIGNAGE_LEADS_TABLE:", repr(os.getenv("QUICKSIGNAGE_LEADS_TABLE")))
+
+
+def setup_logging():
+    """One clean line per activity -> console (host/platform logs) + rotating file backend/logs/leadshot.log"""
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s | %(levelname)-5s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    file_h = RotatingFileHandler(os.path.join(log_dir, "leadshot.log"), maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+    file_h.setFormatter(fmt)
+    out_h = logging.StreamHandler(sys.stdout)
+    out_h.setFormatter(fmt)
+    logging.basicConfig(level=logging.INFO, handlers=[file_h, out_h])
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)  # hide per-request lines (dashboard polls every minute)
+
+
+setup_logging()
+log = logging.getLogger("leadshot")
+
+
+def short(e):
+    """First line of an exception only (Selenium errors carry huge stacktraces)."""
+    lines = str(e).splitlines()
+    return lines[0] if lines else type(e).__name__
+
+
+ALERT_WEBHOOK_URL = os.getenv("ALERT_WEBHOOK_URL", "")            # Slack / Discord incoming webhook
+HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "").rstrip("/")    # healthchecks.io ping URL
+ALERT_COOLDOWN_MIN = int(os.getenv("ALERT_COOLDOWN_MIN", "60"))   # same alert at most once per hour
+_last_alert = {}
+
+
+def alert(message, key=None):
+    """Always writes an ERROR line to the log; also posts to the webhook (rate-limited per key)."""
+    log.error("ALERT | %s", message)
+    key = key or message
+    now = time.time()
+    if now - _last_alert.get(key, 0) < ALERT_COOLDOWN_MIN * 60:
+        return
+    _last_alert[key] = now
+    if not ALERT_WEBHOOK_URL:
+        return
+    text = f"LeadShot: {message}"
+    try:
+        requests.post(ALERT_WEBHOOK_URL, json={"text": text, "content": text}, timeout=10)
+    except Exception as e:
+        log.warning("alert | could not send: %s", short(e))
+
+
+def ping_health(suffix=""):
+    """Heartbeat: healthchecks.io alerts you if these pings stop arriving (server/scheduler dead)."""
+    if not HEALTHCHECK_URL:
+        return
+    try:
+        requests.get(HEALTHCHECK_URL + suffix, timeout=10)
+    except Exception as e:
+        log.warning("health ping | could not send: %s", short(e))
+
 app = Flask(__name__)
 CORS(app)
 db.init_db()
 
-cloudinary.config(
-    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
-    api_key=os.getenv("CLOUDINARY_API_KEY"),
-    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
-    secure=True,
-)
+# Screenshot storage (Supabase or Cloudinary, chosen by STORAGE_PROVIDER in .env)
+storage = get_provider()
+KEEP_LAST_N = int(os.getenv("SCREENSHOT_KEEP_LAST_N", "50"))
 
 CHROMEDRIVER_PATH = os.getenv("CHROMEDRIVER_PATH", "chromedriver.exe")
 
 PROJECTS = [
     {
         "id": "signmakerz", "name": "Signmakerz.com", "folder": "Signmakerz.com",
-        "url": "https://www.signmakerz.com/pages/free-quote",
+        "url": "https://www.signmakerz.com/pages/signmakerz-info",
         "airtable_base_id": os.getenv("SIGNMAKERZ_BASE_ID", ""),
         "airtable_table": os.getenv("SIGNMAKERZ_LEADS_TABLE", "Leads"),
         "airtable_prospect_table": os.getenv("AIRTABLE_PROSPECT_TABLE", "Leads"),
@@ -71,7 +128,7 @@ PROJECTS = [
     },
     {
         "id": "signage_inc", "name": "Signage.inc", "folder": "Signage.inc",
-        "url": "https://signage.inc/pages/custom-business-sign",
+        "url": "https://signage.inc/pages/get-a-quote",
         "airtable_base_id": os.getenv("SIGNAGE_INC_BASE_ID", ""),
         "airtable_table": os.getenv("SIGNAGE_INC_LEADS_TABLE", "Leads"),
         "airtable_prospect_table": os.getenv("AIRTABLE_PROSPECT_TABLE", "Leads"),
@@ -88,7 +145,7 @@ PROJECTS = [
 TEST_DATA = {
     "name": "Lead Dashboard Test",
     "email": "zainabbashir.codeblue@gmail.com",
-    "phone": "+1 (276) 786-4577",
+    "phone": "+1 (111) 111-1111",
     "image": os.getenv("TEST_IMAGE_PATH", "C:\\LeadpageTesting\\CodeBlue.png"),
 }
 
@@ -97,6 +154,21 @@ def get_project(project_id):
     return next((p for p in PROJECTS if p["id"] == project_id), None)
 
 
+# def get_driver():
+#     options = Options()
+#     options.add_argument("--headless=new")
+#     options.add_argument("--window-size=1440,900")
+#     options.add_argument("--no-sandbox")
+#     options.add_argument("--disable-dev-shm-usage")
+#     options.add_argument("--disable-gpu")
+#     options.add_argument("--log-level=3")
+#     options.add_argument("--disable-logging")
+#     options.add_argument("--disable-background-networking")
+#     options.add_experimental_option("excludeSwitches", ["enable-logging"])
+#     driver = webdriver.Chrome(options=options)
+#     driver.set_page_load_timeout(30)
+#     return driver
+
 def get_driver():
     options = Options()
     options.add_argument("--headless=new")
@@ -104,7 +176,10 @@ def get_driver():
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
-    driver = webdriver.Chrome(options=options)
+    if os.getenv("CHROME_BIN"):
+        options.binary_location = os.getenv("CHROME_BIN")
+    service = Service(CHROMEDRIVER_PATH) if CHROMEDRIVER_PATH else Service()
+    driver = webdriver.Chrome(service=service, options=options)
     driver.set_page_load_timeout(30)
     return driver
 
@@ -147,18 +222,33 @@ def discover_pages(driver, base_url, max_pages=6):
             except Exception:
                 continue
     except Exception as e:
-        print(f"  discover_pages ERROR: {e}")
+        log.warning("discover_pages | url=%s error=%s", base_url, short(e))
     return pages
+
+
+def safe_name(text):
+    """Storage keys can't contain spaces or special characters."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text)
 
 
 def upload_screenshot(png_bytes, folder, label, project_name):
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     pub_id = f"{project_name}_{timestamp}" if not label else f"{project_name}_{label}_{timestamp}"
-    tags = [folder] if not label else [folder, label]
-    result = cloudinary.uploader.upload(
-        png_bytes, folder=folder, public_id=pub_id, resource_type="image", tags=tags
-    )
-    return result["secure_url"]
+    url = storage.upload_image(png_bytes, folder, safe_name(pub_id))
+    log.info("upload | project=%s label=%s file=%s", project_name, label or "auto", safe_name(pub_id))
+    return url
+
+
+def iso(dt):
+    return dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+
+
+def image_kind(image_id):
+    """Groups screenshots so auto captures never push out form-filling / after-submission ones."""
+    for kind in ("formfilling", "after", "prospect"):
+        if f"_{kind}_" in image_id:
+            return kind
+    return "auto"
 
 
 def try_fill_field(driver, selectors, value):
@@ -243,18 +333,27 @@ def click_submit(driver):
     return False
 
 
-def enforce_image_retention(folder, keep=100):
+def enforce_image_retention(folder, keep=None):
+    """Keeps the newest `keep` images per kind (auto / formfilling / after / prospect) in a folder."""
+    keep = keep or KEEP_LAST_N
     try:
-        resources = cloudinary.api.resources(type="upload", prefix=f"{folder}/", max_results=500)
-        items = sorted(resources.get("resources", []), key=lambda r: r["created_at"], reverse=True)
-        for r in items[keep:]:
-            cloudinary.uploader.destroy(r["public_id"])
+        groups = {}
+        for img in storage.list_images(folder):
+            groups.setdefault(image_kind(img["id"]), []).append(img)
+        to_delete = []
+        for imgs in groups.values():
+            imgs.sort(key=lambda i: i["created_at"], reverse=True)
+            to_delete += [i["id"] for i in imgs[keep:]]
+        storage.delete_images(to_delete)
+        if to_delete:
+            log.info("retention | folder=%s deleted=%d", folder, len(to_delete))
     except Exception as e:
-        print(f"  ERROR deleting: {e}")
+        log.error("retention | folder=%s error=%s", folder, short(e))
 
 
 def auto_screenshot_job():
-    print(f"\nAuto job: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    log.info("auto_screenshots | start")
+    failures = []
     for project in PROJECTS:
         name, folder, url = project["name"], project["folder"], project["url"]
         driver = None
@@ -272,20 +371,34 @@ def auto_screenshot_job():
                     label = "" if page_url == url else slug_from_url(page_url)
                     upload_screenshot(png, folder, label, name)
                 except Exception as e:
-                    print(f"  ERROR on {page_url}: {e}")
+                    log.error("auto_screenshots | project=%s page=%s error=%s", name, page_url, short(e))
+                    failures.append(name)
         except Exception as e:
-            print(f"  ERROR: {e}")
+            log.error("auto_screenshots | project=%s error=%s", name, short(e))
+            failures.append(name)
         finally:
             if driver:
                 driver.quit()
-        enforce_image_retention(folder, keep=100)
+        enforce_image_retention(folder)
+    if failures:
+        alert(f"Auto screenshots failed for: {', '.join(sorted(set(failures)))} (see logs/leadshot.log)", key="auto_screenshots")
+        ping_health("/fail")
+    else:
+        ping_health()
+    log.info("auto_screenshots | done")
 
 
 def run_scheduler():
-    auto_screenshot_job()
+    try:
+        auto_screenshot_job()
+    except Exception as e:
+        alert(f"scheduler error: {short(e)}", key="scheduler")
     schedule.every(15).minutes.do(auto_screenshot_job)
     while True:
-        schedule.run_pending()
+        try:
+            schedule.run_pending()
+        except Exception as e:
+            alert(f"scheduler error: {short(e)}", key="scheduler")
         time.sleep(30)
 
 
@@ -299,13 +412,11 @@ def get_projects():
 def get_screenshots(folder):
     label = request.args.get("label", None)
     try:
-        tag = label if label else folder
-        resources = cloudinary.api.resources_by_tag(tag, max_results=500, resource_type="image")
-        items = sorted(resources.get("resources", []), key=lambda r: r["created_at"], reverse=True)
-        items = [r for r in items if r["public_id"].startswith(folder + "/")]
+        items = [r for r in storage.list_images(folder) if r["id"].startswith(folder + "/")]
         if label:
-            items = [r for r in items if f"_{label}_" in r["public_id"]]
-        return jsonify([{"url": r["secure_url"], "created_at": r["created_at"], "public_id": r["public_id"]} for r in items])
+            items = [r for r in items if f"_{label}_" in r["id"]]
+        items.sort(key=lambda r: r["created_at"], reverse=True)
+        return jsonify([{"url": r["url"], "created_at": iso(r["created_at"]), "public_id": r["id"]} for r in items])
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -313,22 +424,19 @@ def get_screenshots(folder):
 @app.route("/screenshots-auto/<folder>", methods=["GET"])
 def get_auto_screenshots(folder):
     try:
-        resources = cloudinary.api.resources(type="upload", prefix=f"{folder}/", max_results=500)
-        items = sorted(resources.get("resources", []), key=lambda r: r["created_at"], reverse=True)
-        items = [r for r in items if "_formfilling_" not in r["public_id"] and "_after_" not in r["public_id"]]
-        return jsonify([{"url": r["secure_url"], "created_at": r["created_at"], "public_id": r["public_id"]} for r in items])
+        items = [r for r in storage.list_images(folder) if r["id"].startswith(folder + "/")]
+        items = [r for r in items if "_formfilling_" not in r["id"] and "_after_" not in r["id"]]
+        items.sort(key=lambda r: r["created_at"], reverse=True)
+        return jsonify([{"url": r["url"], "created_at": iso(r["created_at"]), "public_id": r["id"]} for r in items])
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
-@app.route("/run/<project_id>", methods=["POST"])
-def run_project(project_id):
-    project = get_project(project_id)
-    if not project:
-        return jsonify({"error": "Project not found"}), 404
-
+def execute_run(project, trigger="manual"):
+    """Fill + submit the form, upload both screenshots, log the outcome. Used by the Run button."""
     folder, name, url = project["folder"], project["name"], project["url"]
     result = {"formfilling": None, "after": None, "submitted": False, "error": None}
+    log.info("run | project=%s trigger=%s start", name, trigger)
 
     driver = None
     try:
@@ -358,10 +466,21 @@ def run_project(project_id):
             driver.quit()
 
     status = "pass" if result["submitted"] and not result["error"] else ("error" if result["error"] else "fail")
-    db.log_run(project_id, name, "run", status, detail=result.get("error") or "Form filled & submitted")
-    return jsonify(result)
+    db.log_run(project["id"], name, "run", status, detail=result.get("error") or "Form filled & submitted")
+    log.info("run | project=%s trigger=%s status=%s submitted=%s error=%s",
+             name, trigger, status, result["submitted"], short(result["error"]) if result["error"] else "-")
+    if status != "pass":
+        alert(f"Run {status} for {name}: {short(result['error']) if result['error'] else 'form was not submitted'}",
+              key=f"run-{project['id']}")
+    return result
 
-from urllib.parse import urlparse
+
+@app.route("/run/<project_id>", methods=["POST"])
+def run_project(project_id):
+    project = get_project(project_id)
+    if not project:
+        return jsonify({"error": "Project not found"}), 404
+    return jsonify(execute_run(project))
 
 
 @app.route("/api/test/prospect/<project_id>", methods=["POST"])
@@ -385,7 +504,7 @@ def run_prospect_test(project_id):
         driver.set_window_size(1440, 900)
         fill_form(driver)
         driver.execute_script("document.activeElement && document.activeElement.blur();")
-        filled_url = upload_screenshot(full_page_screenshot(driver), project["folder"], "prospect_form", project["name"])
+        filled_url = upload_screenshot(full_page_screenshot(driver), project["folder"], "prospect", project["name"])
         time.sleep(6)
         driver.get("about:blank")
         time.sleep(2)
@@ -393,9 +512,7 @@ def run_prospect_test(project_id):
         if driver:
             driver.quit()
 
-
     record = find_latest_record_by_domain(base_id, table_name, "Page URL", domain, max_wait=15)
-
     if not record:
         result = {"status": "fail", "reason": "record_not_found"}
     else:
@@ -417,16 +534,40 @@ def run_prospect_test(project_id):
             "record_id": record["id"],
         }
 
-    record_fields = record["fields"] if record else None
-    at_img = render_record_as_image(record_fields, title=f"{project['name']} - Airtable Record")
-    at_url = upload_screenshot(at_img, project["folder"], "prospect_airtable", project["name"])
-
     result["form_screenshot"] = filled_url
-    result["airtable_screenshot"] = at_url
+    result["airtable_fields"] = record["fields"] if record else {}
+    result["checked_at"] = datetime.now(timezone.utc).isoformat()
+    if result["status"] != "pass":
+        why = result.get("reason") or "mismatch: " + ", ".join(result.get("mismatches", {}))
+        alert(f"Prospect mapping failed for {project['name']} ({why})", key=f"prospect-{project_id}")
 
-    db.log_run(project_id, project["name"], "prospect", result["status"],
-                detail="Mapping verified" if result["status"] == "pass" else result.get("reason", "Mismatch found"))
+    db.log_run(
+        project_id, project["name"], "prospect", result["status"],
+        detail="Mapping verified" if result["status"] == "pass" else result.get("reason", "Mismatch found"),
+        meta=result,
+    )
     return jsonify(result)
+ 
+
+@app.route("/api/prospect-history/<project_id>", methods=["GET"])
+def prospect_history(project_id):
+    limit = int(request.args.get("limit", 20))
+    runs = db.get_recent_runs(limit=limit, project_id=project_id)
+    prospect_runs = [r for r in runs if r["test_type"] == "prospect"]
+    history = []
+    for r in prospect_runs:
+        meta = json.loads(r["meta_json"] or "{}")
+        history.append({
+            "id": r["id"],
+            "status": r["status"],
+            "detail": r["detail"],
+            "checked_at": meta.get("checked_at", r["created_at"]),
+            "form_screenshot": meta.get("form_screenshot"),
+            "fields": meta.get("fields", {}),
+            "airtable_fields": meta.get("airtable_fields", {}),
+        })
+    return jsonify({"history": history})
+
 
 @app.route("/api/test/aicall/<project_id>", methods=["POST"])
 def run_aicall_test(project_id):
@@ -510,24 +651,6 @@ def check_duplicate_across_bases():
     return jsonify({"email": email, "name": name, "results": results})
 
 
-# @app.route("/api/leads/pipeline/<project_id>", methods=["GET"])
-# def lead_pipeline(project_id):
-#     """Full-funnel status for a single email: submitted -> qualified -> duplicate-checked."""
-#     project = get_project(project_id)
-#     if not project:
-#         return jsonify({"error": "Project not found"}), 404
-
-#     email = request.args.get("email", TEST_DATA["email"])
-#     other_projects = [
-#         {"name": p["name"], "base_id": p["airtable_base_id"], "table": p["airtable_table"]}
-#         for p in PROJECTS if p["id"] != project_id and p["airtable_base_id"]
-#     ]
-#     result = get_lead_pipeline_status(
-#         project["airtable_base_id"], project["airtable_table"], email, other_projects
-#     )
-#     return jsonify(result)
-
-
 
 @app.route("/api/leads/pipeline/<project_id>", methods=["GET"])
 def lead_pipeline(project_id):
@@ -545,12 +668,6 @@ def lead_pipeline(project_id):
         project["airtable_base_id"], project["airtable_table"], email, other_projects
     )
     return jsonify(result)
-
-
-
-
-
-
 
 @app.route("/api/lead-info/<project_id>", methods=["GET"])
 def lead_info(project_id):
@@ -641,7 +758,25 @@ def analytics_runs():
     return jsonify(db.get_recent_runs(limit=limit, project_id=project_id))
 
 
+
+#payment link
+@app.route("/api/payment-link-check/<project_id>", methods=["GET"])
+def payment_link_check(project_id):
+    project = get_project(project_id)
+    if not project:
+        return jsonify({"error": "Project not found"}), 404
+
+    email = request.args.get("email", "").strip()
+    if not email:
+        return jsonify({"error": "email is required"}), 400
+
+    result = get_payment_link_check(
+        project["airtable_base_id"], project["airtable_table"], email
+    )
+    return jsonify(result)
+
 if __name__ == "__main__":
     scheduler_thread = threading.Thread(target=run_scheduler, daemon=True)
     scheduler_thread.start()
-    app.run(host="0.0.0.0", port=5000, debug=True, use_reloader=False)
+    # app.run(host="0.0.0.0", port=5000, debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=False, use_reloader=False)
