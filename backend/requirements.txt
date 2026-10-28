@@ -6,3 +6,5 @@ python-dotenv
 Pillow
 requests
 schedule
+supabase
+
